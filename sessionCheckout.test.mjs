@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,8 +18,10 @@ import {
   credentialUnreachedCases,
   credentialUnreadMap,
 } from "./credentialUnreached.fixture.mjs";
+import { heldGitMade } from "./heldGit.fixture.mjs";
 import {
   sessionCheckout,
+  sessionCheckoutGit,
   sessionCheckoutTimeoutMs,
 } from "./sessionCheckout.mjs";
 
@@ -404,4 +407,30 @@ test("a clone that did not finish leaves nothing of its tree behind", async () =
     assert.equal(checkout, undefined);
     await assert.rejects(stat(directory), { code: "ENOENT" });
   });
+});
+
+/** Catches a stopped git call answered while git still runs, so what follows it runs alongside. */
+test("a git call its signal stops settles only once git has exited", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chuggy-session-checkout-"));
+  try {
+    const held = await heldGitMade(root);
+    const stop = new globalThis.AbortController();
+    const called = sessionCheckoutGit(["status"], {
+      ...held.options,
+      signal: stop.signal,
+    });
+    const endedWhenSettled = called.then(
+      () => existsSync(held.ended),
+      () => existsSync(held.ended),
+    );
+    await held.started();
+
+    stop.abort();
+    await held.released();
+
+    await assert.rejects(called, { name: "AbortError" });
+    assert.ok(await endedWhenSettled, "the call settled while git still ran");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
