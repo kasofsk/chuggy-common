@@ -28,6 +28,10 @@
  * mirrors' directory, so the repository it finds itself in is never the one
  * the supervisor happened to be started in.
  *
+ * A MIRROR IS MADE BESIDE ITS PLACE AND RENAMED INTO IT, so a making stopped
+ * at any moment leaves a sibling the next opening sweeps, never a mirror git
+ * cannot fetch into.
+ *
  * A MIRROR IS PRUNED ONLY WHEN NOTHING BORROWS FROM IT. A clone's objects that
  * no ref of its mirror still reaches would go with a prune, so `pruned` is for
  * a supervisor that holds no session's tree at all.
@@ -35,7 +39,17 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, chown, lstat, mkdir, readdir, stat } from "node:fs/promises";
+import {
+  chmod,
+  chown,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
@@ -69,6 +83,9 @@ const chatMirrorMode = 0o2750;
 /** What a mirror's name ends in, and nothing else in the mirrors' directory does. */
 const chatMirrorSuffix = ".git";
 
+/** What a mirror being made is named with, after its mirror's path. */
+const chatMirrorMaking = ".making-";
+
 /** What git makes each file of a mirror with. */
 const chatMirrorShared = "0640";
 
@@ -93,7 +110,9 @@ export async function chatMirrorsOpened({
   await chmod(root, chatMirrorsMode);
   const groups = new Map();
   for (const name of await readdir(root))
-    if (name.endsWith(chatMirrorSuffix))
+    if (name.includes(chatMirrorMaking))
+      await rm(join(root, name), { recursive: true, force: true });
+    else if (name.endsWith(chatMirrorSuffix))
       groups.set(join(root, name), (await stat(join(root, name))).gid);
   const queues = new Map();
   const mirrors = { root, groupFirst, groupCount, owner, own, run, groups };
@@ -163,18 +182,10 @@ function chatMirrorGroup(mirrors, path) {
 
 /** The mirror at `path` made where it is not, or was left half-made, and fetched from `repository`. */
 async function chatMirrorFetched(mirrors, { path, group }, repository, call) {
-  const { run, owner, own, root } = mirrors;
+  const { run, root } = mirrors;
   const options = { ...call, cwd: root, timeout: sessionCheckoutTimeoutMs };
-  if (!(await chatMirrorMade(path))) {
-    await mkdir(path, { recursive: true, mode: chatMirrorMode });
-    await own(path, owner, group);
-    await chmod(path, chatMirrorMode);
-    await run(
-      ["init", "--bare", `--shared=${chatMirrorShared}`, path],
-      options,
-    );
-    await run(["--git-dir", path, "config", "gc.auto", "0"], options);
-  }
+  if (!(await chatMirrorMade(path)))
+    await chatMirrorFetchedMaking(mirrors, { path, group }, options);
   const { stdout } = await run(
     ["ls-remote", "--symref", repository, "HEAD"],
     options,
@@ -197,10 +208,39 @@ async function chatMirrorFetched(mirrors, { path, group }, repository, call) {
     await run(["--git-dir", path, "symbolic-ref", "HEAD", head], options);
 }
 
-/** Whether a mirror's repository is already at `path`. */
+/** The mirror at `path` made in a sibling, owned there, and renamed over whatever was at `path`. */
+async function chatMirrorFetchedMaking(mirrors, { path, group }, options) {
+  const { run, owner, own } = mirrors;
+  const making = await mkdtemp(`${path}${chatMirrorMaking}`);
+  try {
+    await own(making, owner, group);
+    await chmod(making, chatMirrorMode);
+    await run(
+      ["init", "--bare", `--shared=${chatMirrorShared}`, making],
+      options,
+    );
+    await run(["--git-dir", making, "config", "gc.auto", "0"], options);
+    await rm(path, { recursive: true, force: true });
+    await rename(making, path);
+  } finally {
+    await rm(making, { recursive: true, force: true });
+  }
+}
+
+/** Whether a whole bare repository is at `path`: what `git init --bare` makes of one. */
 async function chatMirrorMade(path) {
   try {
-    return (await stat(join(path, "HEAD"))).isFile();
+    const [head, config, objects, refs] = await Promise.all(
+      ["HEAD", "config", "objects", "refs"].map((name) =>
+        stat(join(path, name)),
+      ),
+    );
+    return (
+      head.isFile() &&
+      config.isFile() &&
+      objects.isDirectory() &&
+      refs.isDirectory()
+    );
   } catch {
     return false;
   }

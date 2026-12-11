@@ -8,6 +8,8 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -18,7 +20,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -29,6 +31,7 @@ import {
   chatMirrorsOpened,
 } from "./chatCheckout.mjs";
 import { credentialUnreachedCases } from "./credentialUnreached.fixture.mjs";
+import { heldGitMade } from "./heldGit.fixture.mjs";
 import { sessionCheckoutGit } from "./sessionCheckout.mjs";
 
 const run = promisify(execFile);
@@ -153,9 +156,20 @@ test("a session's tree is a shared clone of its repository's mirror, at the remo
     assert.equal(await gitOut(["remote", "get-url", "origin"], directory), url);
     const [mirror] = await readdir(join(root, "mirrors"));
     const path = join(root, "mirrors", mirror);
-    assert.deepEqual(owned, [
-      { path, user: process.getuid(), group: chatMirrorGroupFirst },
-    ]);
+    assert.deepEqual(
+      owned.map(({ path: made, user, group }) => ({
+        within: dirname(made),
+        user,
+        group,
+      })),
+      [
+        {
+          within: join(root, "mirrors"),
+          user: process.getuid(),
+          group: chatMirrorGroupFirst,
+        },
+      ],
+    );
     const alternates = await readFile(
       join(directory, ".git", "objects", "info", "alternates"),
       "utf8",
@@ -466,6 +480,159 @@ test("a checkout its session's stop cancels is no tree, and the next is made", a
       servicesOf(mirrors, url),
     );
     assert.equal(next.checkout?.commit, head);
+  });
+});
+
+/** How long a stopped git is held running, in which the next session's git must not start. */
+const chatCheckoutStoppedHeldMs = 250;
+
+/** Catches a stopped session's git still making a mirror while the next session's fetches into it. */
+test("a checkout stopped while its mirror is made has the next session's git wait for the stopped one to exit", async () => {
+  await scratch(async ({ root }) => {
+    const { url, head } = await remoteOf(root);
+    const stop = new globalThis.AbortController();
+    let held;
+    let heldMade = () => undefined;
+    const heldReady = new Promise((resolve) => {
+      heldMade = resolve;
+    });
+    const laterRan = [];
+    const mirrors = await chatMirrorsOpened({
+      root: join(root, "mirrors"),
+      own: async () => undefined,
+      run: async (args, options) => {
+        if (held === undefined && args[0] === "init") {
+          held = await heldGitMade(root, `: > "${args.at(-1)}/HEAD"`);
+          heldMade(held);
+          return sessionCheckoutGit(args, { ...options, ...held.options });
+        }
+        if (options.signal === undefined)
+          laterRan.push({ args, heldEnded: existsSync(held?.ended ?? "") });
+        return sessionCheckoutGit(args, options);
+      },
+    });
+    const stopped = chatCheckout(
+      task,
+      bearer,
+      join(root, "session-1"),
+      servicesOf(mirrors, url, { signal: stop.signal }),
+    );
+    const stoppedGit = await heldReady;
+    await stoppedGit.started();
+    let queuedNext = () => undefined;
+    const nextQueued = new Promise((resolve) => {
+      queuedNext = resolve;
+    });
+    const next = chatCheckout(
+      task,
+      bearer,
+      join(root, "session-2"),
+      servicesOf(
+        {
+          ...mirrors,
+          updated: (...asked) => {
+            const updated = mirrors.updated(...asked);
+            queuedNext();
+            return updated;
+          },
+        },
+        url,
+      ),
+    );
+    await nextQueued;
+
+    stop.abort();
+    await new Promise((resolve) =>
+      globalThis.setTimeout(resolve, chatCheckoutStoppedHeldMs),
+    );
+    await stoppedGit.released();
+
+    assert.deepEqual(await stopped, { checkout: undefined });
+    assert.equal((await next).checkout?.commit, head);
+    assert.ok(laterRan.length > 0);
+    assert.deepEqual(
+      laterRan.filter(({ heldEnded }) => !heldEnded),
+      [],
+      "the next session's git ran while the stopped one still did",
+    );
+  });
+});
+
+/** The path a mirror of `url` is kept at under `mirrorsRoot`. */
+function mirrorPathOf(mirrorsRoot, url) {
+  return join(
+    mirrorsRoot,
+    `${createHash("sha256").update(url).digest("hex")}.git`,
+  );
+}
+
+/** Catches a mirror judged made by a `HEAD` its killed making wrote, which git cannot fetch into. */
+test("a mirror whose making is killed once HEAD is written is no mirror, and the next checkout makes it", async () => {
+  await scratch(async ({ root }) => {
+    const { url, head } = await remoteOf(root);
+    let killed = false;
+    const mirrors = await chatMirrorsOpened({
+      root: join(root, "mirrors"),
+      own: async () => undefined,
+      run: async (args, options) => {
+        if (!killed && args[0] === "init") {
+          killed = true;
+          await writeFile(
+            join(args.at(-1) ?? "", "HEAD"),
+            "ref: refs/heads/main\n",
+          );
+          throw new Error("killed after HEAD, before objects/");
+        }
+        return sessionCheckoutGit(args, options);
+      },
+    });
+
+    const first = await chatCheckout(
+      task,
+      bearer,
+      join(root, "session-1"),
+      servicesOf(mirrors, url),
+    );
+
+    assert.deepEqual(first, { checkout: undefined });
+    assert.deepEqual(await readdir(join(root, "mirrors")), []);
+    const next = await chatCheckout(
+      task,
+      bearer,
+      join(root, "session-2"),
+      servicesOf(mirrors, url),
+    );
+    assert.equal(next.checkout?.commit, head);
+  });
+});
+
+/** Catches a supervisor that trusts a half-made mirror it finds, or keeps the makings a killed one left. */
+test("mirrors opened over a half-made mirror and a left making sweep the making and make the mirror again", async () => {
+  await scratch(async ({ root }) => {
+    const { url, head } = await remoteOf(root);
+    const mirrorsRoot = join(root, "mirrors");
+    const path = mirrorPathOf(mirrorsRoot, url);
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "HEAD"), "ref: refs/heads/main\n");
+    const making = `${path}.making-abcdef`;
+    await mkdir(join(making, "objects"), { recursive: true });
+
+    const mirrors = await chatMirrorsOpened({
+      root: mirrorsRoot,
+      own: async () => undefined,
+    });
+
+    assert.deepEqual(await readdir(mirrorsRoot), [
+      path.slice(mirrorsRoot.length + 1),
+    ]);
+    const made = await chatCheckout(
+      task,
+      bearer,
+      join(root, "session-1"),
+      servicesOf(mirrors, url),
+    );
+    assert.equal(made.checkout?.commit, head);
+    assert.equal(await gitOut(["config", "gc.auto"], path), "0");
   });
 });
 

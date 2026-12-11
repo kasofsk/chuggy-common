@@ -47,7 +47,6 @@
 
 import { execFile } from "node:child_process";
 import { rm } from "node:fs/promises";
-import { promisify } from "node:util";
 
 import { jobRepositoryDirectory } from "./job.mjs";
 import { planeCredentialUnreachedText } from "./planeCredential.mjs";
@@ -56,8 +55,6 @@ import {
   workerRepository,
   workerRepositoryUrl,
 } from "./repository.mjs";
-
-const executeFile = promisify(execFile);
 
 /** What one git call may print back, matching the worker's own ceiling. */
 const sessionCheckoutBufferBytesMax = 16 * 1024 * 1024;
@@ -81,11 +78,32 @@ const sessionCheckoutBufferBytesMax = 16 * 1024 * 1024;
  */
 export const sessionCheckoutTimeoutMs = 300_000;
 
-/** One git call, bounded in what it may print back. */
-export async function sessionCheckoutGit(args, options) {
-  return executeFile("git", args, {
-    maxBuffer: sessionCheckoutBufferBytesMax,
-    ...options,
+/**
+ * One git call, bounded in what it may print back, settled only once git has
+ * exited. A `signal` aborted has `execFile` answer as it sends the kill, while
+ * git is still running; what follows a stopped call waits for the process.
+ */
+export function sessionCheckoutGit(args, options) {
+  return new Promise((resolve, reject) => {
+    let answered;
+    const child = execFile(
+      "git",
+      args,
+      { maxBuffer: sessionCheckoutBufferBytesMax, ...options },
+      (failure, stdout, stderr) => {
+        answered = () =>
+          failure === null
+            ? resolve({ stdout, stderr })
+            : reject(Object.assign(failure, { stdout, stderr }));
+        if (
+          child.pid === undefined ||
+          child.exitCode !== null ||
+          child.signalCode !== null
+        )
+          answered();
+      },
+    );
+    child.once("exit", () => answered?.());
   });
 }
 
