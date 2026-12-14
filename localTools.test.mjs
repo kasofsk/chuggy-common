@@ -155,7 +155,7 @@ test("a person's agent is given every project tool, under one project's routes",
   assert.notEqual(context.turn(), first);
 });
 
-test("a person's agent is given every thread settings, placement, agent-account and pull request merge tool", () => {
+test("a person's agent is given every thread settings, placement, agent-account, pull request merge and connector tool", () => {
   const context = localToolContext({
     site: "https://chuggy.test",
     tenant: "vteng",
@@ -171,6 +171,7 @@ test("a person's agent is given every thread settings, placement, agent-account 
     "ProjectSettings",
     "AgentAccounts",
     "ProposalMerge",
+    "ProjectConnectors",
   ]) {
     assert.ok(chuggyToolCapabilities[capability].length > 0, capability);
     for (const tool of chuggyToolCapabilities[capability])

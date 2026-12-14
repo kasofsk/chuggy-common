@@ -3997,6 +3997,12 @@ const placementRead = {
   runners: { mine: "Unregistered", project: "Live" },
 };
 
+/** A connector write's body, as write_connector sends it. */
+const connectorWritten = {
+  kind: "Aws",
+  settings: { roleArn: "arn:aws:iam::123456789012:role/chuggy" },
+};
+
 /** What every project tool is driven with where a suite drives them all. */
 const projectToolArguments = {
   list_tickets: {},
@@ -4069,6 +4075,10 @@ const projectToolArguments = {
   retry_paused_agent: { agent: "Claude" },
   retire_credential: { agent: "Claude", credential: "work" },
   merge_pull_request: { ticket: 26 },
+  list_connectors: {},
+  read_connector_history: {},
+  write_connector: { name: "aws-prod", connector: connectorWritten },
+  remove_connector: { name: "aws-prod", expectedRevision: 2 },
 };
 
 /** What every member tool is driven with where a suite drives them all. */
@@ -4333,7 +4343,9 @@ test("every project tool a session holds asks its route, read_docs the docs host
                             ? JSON.stringify(threadSettingsRead())
                             : path.endsWith("/session-placement")
                               ? JSON.stringify(placementRead)
-                              : "{}",
+                              : path.endsWith("/connectors/history")
+                                ? JSON.stringify({ changes: [] })
+                                : "{}",
       }),
     );
 
@@ -5882,5 +5894,306 @@ test("no session's roster allows merge_pull_request", () => {
     const { allowedTools, disallowedTools } = sessionAllowedTools(roster);
     assert.ok(!allowedTools.includes(tool), roster.join(","));
     assert.ok(disallowedTools.includes(tool), roster.join(","));
+  }
+});
+
+/** The routes the connector tools reach for the session's project. */
+const connectorsPath = "/api/v1/tenants/vteng/projects/chuggy/connectors";
+
+/** One connector change as the history route answers it, `change` its number. */
+function connectorChangeOf(change) {
+  return {
+    change,
+    changedAt: "2026-12-01T10:00:00.000000Z",
+    author: { kind: "User", subject: "u-1" },
+    name: `aws-${String(change)}`,
+    kind: "Aws",
+    settings: { roleArn: `arn:aws:iam::123456789012:role/${"r".repeat(300)}` },
+    action: "Changed",
+  };
+}
+
+test("list_connectors makes the one GET to the project's connectors route and relays its body", async () => {
+  const body = JSON.stringify({
+    connectors: [{ name: "aws-prod", revision: 2, ...connectorWritten }],
+  });
+  const { api, call } = toolsOf({}, () => ({ status: 200, body }));
+
+  const answer = await call("list_connectors", {});
+
+  assert.equal(textOf(answer), `HTTP 200\n${body}`);
+  assert.deepEqual(
+    api.calls.map(({ method, path }) => [method, path]),
+    [["GET", connectorsPath]],
+  );
+});
+
+test("read_connector_history reads the first page, or the page before the `next` it is given", async () => {
+  const { api, call } = toolsOf({}, () => ({
+    status: 200,
+    body: JSON.stringify({ changes: [] }),
+  }));
+
+  await call("read_connector_history", {});
+  await call("read_connector_history", { before: 41 });
+
+  assert.deepEqual(
+    api.calls.map(({ method, path }) => [method, path]),
+    [
+      ["GET", `${connectorsPath}/history`],
+      ["GET", `${connectorsPath}/history?before=41`],
+    ],
+  );
+});
+
+test("read_connector_history answers a page that fits whole, `next` as the route answered it", async () => {
+  const page = {
+    changes: [connectorChangeOf(5), connectorChangeOf(4)],
+    next: 4,
+  };
+  const { call } = toolsOf({}, () => ({
+    status: 200,
+    body: JSON.stringify(page),
+  }));
+
+  const answer = await call("read_connector_history", {});
+
+  assert.equal(answer.isError, undefined, textOf(answer));
+  assert.equal(textOf(answer), `HTTP 200\n${JSON.stringify(page)}`);
+});
+
+test("a connector history page larger than one answer answers its newest changes that fit, and the `next` that reads on from them", async () => {
+  const changes = Array.from({ length: 100 }, (_, index) =>
+    connectorChangeOf(200 - index),
+  );
+  const page = { changes, next: 101 };
+  assert.ok(
+    chuggyToolAnswerBytes(JSON.stringify(page)) > chuggyToolAnswerBytesMax,
+  );
+  const { call } = toolsOf({}, () => ({
+    status: 200,
+    body: JSON.stringify(page),
+  }));
+
+  const answer = await call("read_connector_history", {});
+
+  assert.equal(answer.isError, undefined, textOf(answer));
+  assert.ok(chuggyToolAnswerBytes(textOf(answer)) <= chuggyToolAnswerBytesMax);
+  const [head, json] = textOf(answer).split("\n");
+  assert.equal(head, "HTTP 200");
+  const answered = JSON.parse(json);
+  const kept = answered.changes.length;
+  assert.ok(kept > 0 && kept < changes.length, String(kept));
+  assert.deepEqual(answered.changes, changes.slice(0, kept));
+  assert.equal(answered.next, changes[kept - 1].change);
+  const oneMore = {
+    changes: changes.slice(0, kept + 1),
+    next: changes[kept].change,
+  };
+  assert.ok(
+    chuggyToolAnswerBytes(`HTTP 200\n${JSON.stringify(oneMore)}`) >
+      chuggyToolAnswerBytesMax,
+  );
+});
+
+test("read_connector_history relays a refusal unaltered", async () => {
+  const body = JSON.stringify({ error: { code: "NotFound", message: "m" } });
+  const { call } = toolsOf({}, () => ({ status: 404, body }));
+
+  const answer = await call("read_connector_history", {});
+
+  assert.equal(textOf(answer), `HTTP 404\n${body}`);
+  assert.equal(answer.isError, true);
+});
+
+test("write_connector makes the one PUT to its connector's route, with the write's body unaltered", async () => {
+  const connector = { expectedRevision: 2, ...connectorWritten };
+  const { api, call } = toolsOf({}, () => ({ status: 200, body: "{}" }));
+
+  await call("write_connector", { name: "aws-prod", connector });
+
+  assert.deepEqual(
+    api.calls.map(({ method, path, init }) => [
+      method,
+      path,
+      JSON.parse(init.body),
+    ]),
+    [["PUT", `${connectorsPath}/aws-prod`, connector]],
+  );
+});
+
+/** A connector refusal's body, `standing` the revision it names where it names one. */
+function connectorRefusalOf(code, standing) {
+  return JSON.stringify({
+    error: { code, message: "m" },
+    ...(standing === undefined ? {} : { standing }),
+  });
+}
+
+test("write_connector and remove_connector relay every answer the route gives, status and body unaltered", async () => {
+  const standing = JSON.stringify({
+    name: "aws-prod",
+    revision: 3,
+    ...connectorWritten,
+  });
+  for (const [tool, args, status, body] of [
+    [
+      "write_connector",
+      { name: "aws-prod", connector: connectorWritten },
+      201,
+      standing,
+    ],
+    [
+      "write_connector",
+      {
+        name: "aws-prod",
+        connector: { expectedRevision: 2, ...connectorWritten },
+      },
+      200,
+      standing,
+    ],
+    [
+      "write_connector",
+      {
+        name: "aws-prod",
+        connector: { expectedRevision: 2, ...connectorWritten },
+      },
+      409,
+      connectorRefusalOf("ConnectorStale", 3),
+    ],
+    [
+      "write_connector",
+      { name: "aws-prod", connector: connectorWritten },
+      409,
+      connectorRefusalOf("ConnectorStale", 3),
+    ],
+    [
+      "write_connector",
+      { name: "aws-new", connector: connectorWritten },
+      409,
+      connectorRefusalOf("ConnectorLimitReached"),
+    ],
+    [
+      "write_connector",
+      { name: "aws-prod", connector: connectorWritten },
+      404,
+      connectorRefusalOf("NotFound"),
+    ],
+    ["remove_connector", { name: "aws-prod", expectedRevision: 2 }, 204, ""],
+    [
+      "remove_connector",
+      { name: "aws-prod", expectedRevision: 2 },
+      409,
+      connectorRefusalOf("ConnectorStale", 3),
+    ],
+    [
+      "remove_connector",
+      { name: "aws-gone", expectedRevision: 2 },
+      404,
+      connectorRefusalOf("ConnectorNotFound"),
+    ],
+  ]) {
+    const { api, call } = toolsOf({}, () => ({ status, body }));
+
+    const answer = await call(tool, args);
+
+    assert.equal(textOf(answer), `HTTP ${String(status)}\n${body}`, body);
+    assert.equal(answer.isError, status >= 400 ? true : undefined, body);
+    assert.equal(api.calls.length, 1, body);
+  }
+});
+
+test("remove_connector makes the one DELETE to its connector's route, against the revision it is given", async () => {
+  const { api, call } = toolsOf({}, () => ({ status: 204, body: "" }));
+
+  await call("remove_connector", { name: "aws-prod", expectedRevision: 2 });
+
+  assert.deepEqual(
+    api.calls.map(({ method, path, init }) => [method, path, init.body]),
+    [["DELETE", `${connectorsPath}/aws-prod?expectedRevision=2`, undefined]],
+  );
+});
+
+test("a connector tool refuses a name, a revision or a body the contract does not admit and asks nothing", async () => {
+  for (const [tool, args] of [
+    ["write_connector", { name: "AWS", connector: connectorWritten }],
+    ["write_connector", { name: "../x", connector: connectorWritten }],
+    ["write_connector", { name: "aws-prod" }],
+    [
+      "write_connector",
+      {
+        name: "aws-prod",
+        connector: { kind: "Gcp", settings: connectorWritten.settings },
+      },
+    ],
+    [
+      "write_connector",
+      {
+        name: "aws-prod",
+        connector: { ...connectorWritten, settings: { roleArn: "{{file:x}}" } },
+      },
+    ],
+    [
+      "write_connector",
+      { name: "aws-prod", connector: { ...connectorWritten, secret: "s" } },
+    ],
+    [
+      "write_connector",
+      { name: "aws-prod", connector: { kind: "Oracle", settings: {} } },
+    ],
+    ["remove_connector", { name: "aws-prod" }],
+    ["remove_connector", { name: "aws-prod", expectedRevision: 0 }],
+    ["read_connector_history", { before: "41" }],
+  ]) {
+    const { api, call } = toolsOf();
+
+    const answer = await call(tool, args);
+
+    assert.equal(answer.isError, true, JSON.stringify(args));
+    assert.deepEqual(api.calls, [], JSON.stringify(args));
+  }
+});
+
+test("each connector tool says what a connector is, and each write says it acts on your owner's word only", () => {
+  const described = (name) =>
+    chuggyProjectTools.find((tool) => tool.name === name).description;
+  for (const name of ["list_connectors", "write_connector"])
+    for (const named of [
+      "Aws {roleArn, sessionTags?}",
+      "Gcp {projectNumber, pool, provider, serviceAccount?}",
+      "Azure {tenantId, clientId}",
+      "Anthropic {organizationId, federationRuleId, serviceAccountId?, workspaceId?}",
+      "It holds no secret",
+      "`chuggy.connector.<name>` in its `authority.credentials`",
+      "a job listing a connector its project does not hold fails as any credential not delivered does",
+      "RunCredentialAbsent",
+    ])
+      assert.ok(described(name).includes(named), `${name}: ${named}`);
+  for (const name of ["write_connector", "remove_connector"])
+    for (const named of [
+      "on your owner's word only",
+      "`administer` in read_abilities",
+      "409 ConnectorStale with the `standing` revision",
+    ])
+      assert.ok(described(name).includes(named), `${name}: ${named}`);
+  assert.ok(described("write_connector").includes("409 ConnectorLimitReached"));
+  assert.ok(described("remove_connector").includes("404 ConnectorNotFound"));
+  assert.ok(described("read_connector_history").includes("newest first"));
+});
+
+test("no session's roster allows a connector tool", () => {
+  for (let subset = 0; subset < 2 ** sessionCapabilities.length; subset += 1) {
+    const roster = sessionCapabilities.filter(
+      (_, index) => ((subset >> index) & 1) === 1,
+    );
+    const { allowedTools, disallowedTools } = sessionAllowedTools(roster);
+    for (const tool of chuggyToolCapabilities.ProjectConnectors) {
+      const named = `${chuggyToolPrefix}${tool}`;
+      assert.ok(!allowedTools.includes(named), `${roster.join(",")}: ${tool}`);
+      assert.ok(
+        disallowedTools.includes(named),
+        `${roster.join(",")}: ${tool}`,
+      );
+    }
   }
 });
