@@ -1245,6 +1245,11 @@ const everyToolArgument = {
   agent: "Claude",
   settings: { fiveHourPercent: 90, sevenDayPercent: 90, pausesThreads: true },
   credential: "default",
+  name: "aws-prod",
+  connector: {
+    kind: "Aws",
+    settings: { roleArn: "arn:aws:iam::123456789012:role/chuggy" },
+  },
 };
 
 /** What a tool whose parameter shares a name with another tool's takes in place of `everyToolArgument`'s. */
@@ -1274,14 +1279,17 @@ test("every tool and tools' route named as not built here is the contract's, and
   );
 });
 
-/** The routes of the tools' table one path matches. */
+/** The routes of the tools' table one path matches, a router's way: those with the fewest parameters, so a fixed segment wins over a parameter. */
 function toolRoutesMatching(pathname) {
-  return Object.entries(chuggyToolRoutes)
-    .filter(([, pattern]) =>
-      new RegExp(`^${pattern.replace(/:[A-Za-z]+/gu, "[^/]+")}$`, "u").test(
-        pathname,
-      ),
-    )
+  const parameters = (pattern) => pattern.match(/:[A-Za-z]+/gu)?.length ?? 0;
+  const matched = Object.entries(chuggyToolRoutes).filter(([, pattern]) =>
+    new RegExp(`^${pattern.replace(/:[A-Za-z]+/gu, "[^/]+")}$`, "u").test(
+      pathname,
+    ),
+  );
+  const fewest = Math.min(...matched.map(([, pattern]) => parameters(pattern)));
+  return matched
+    .filter(([, pattern]) => parameters(pattern) === fewest)
     .map(([name]) => name);
 }
 

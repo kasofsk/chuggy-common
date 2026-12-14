@@ -93,6 +93,7 @@ export const localToolCapabilities = [
   "ProjectSettings",
   "AgentAccounts",
   "ProposalMerge",
+  "ProjectConnectors",
 ];
 
 /** What a submitted command made again answers here, where every call is a turn of its own. */

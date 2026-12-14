@@ -70,6 +70,12 @@
  * fit, in the route's order, by repository and then target, since its route's
  * bound is likewise its tickets' rather than one answer's.
  *
+ * ANOTHER IS A PAGE OF CONNECTOR CHANGES, ANSWERED AS THE NEWEST THAT FIT. Its
+ * route answers a page of a fixed size, bounded by what a change weighs rather
+ * than by what one answer holds, and takes no page bound to ask with, so
+ * `read_connector_history` answers the newest whole changes that fit and a
+ * `next` that reads on from them.
+ *
  * ANOTHER IS A CONFIGURATION, ANSWERED BY `path` where it is larger than one
  * answer. Its route answers the canonical whole, bounded by what a
  * configuration may hold rather than by what one answer holds, so
@@ -198,6 +204,7 @@ import {
   builtInToolCapabilities,
   chuggyDocsIndex,
   chuggyToolCapabilities,
+  chuggyToolConnectorHistoryResponseBytesMax,
   chuggyToolDocsResponseBytesMax,
   chuggyToolDispatchViewResponseBytesMax,
   chuggyToolEpicViewResponseBytesMax,
@@ -213,6 +220,9 @@ import {
   chuggyToolTicketLandingsResponseBytesMax,
   chuggyToolTimeoutMs,
   configurationSelectionSchema,
+  connectorNameSchema,
+  connectorRevisionSchema,
+  connectorWriteRequestSchema,
   consolePageSchema,
   dependentRelationsAdmitted,
   epicContentBytesMax,
@@ -233,6 +243,7 @@ import {
   threadTurnsAnsweredMax,
   ticketLandingsAnsweredMax,
 } from "@chuggy/worker-contract/sessionTools";
+import { connectorCredentialPrefix } from "@chuggy/worker-contract/workerEnvironment";
 import { workerRunCredentialSchema } from "@chuggy/worker-contract/workerPlane";
 
 import { boundedResponseBytes } from "./boundedResponse.mjs";
@@ -1774,6 +1785,51 @@ function updatePlacement(context, args) {
   });
 }
 
+/** Each kind of connector and its settings, `?` on one it may leave out, as the write route's body shapes them. */
+const connectorKindsText = connectorWriteRequestSchema.options
+  .map(({ shape }) => {
+    const settings = Object.entries(shape.settings.shape).map(
+      ([field, schema]) =>
+        `${field}${schema._zod.optin === "optional" ? "?" : ""}`,
+    );
+    return `${shape.kind.value} {${settings.join(", ")}}`;
+  })
+  .join(", ");
+
+/** What a connector is and how a job is given one, which each connector tool says. */
+const chuggyConnectorDescription = `A connector is a cloud integration of this project's, by its name: its \`kind\` and that kind's \`settings\`, ${connectorKindsText}. It holds no secret: chuggy signs a job that asks for it an identity token for it. A workload asks for one as \`${connectorCredentialPrefix}<name>\` in its \`authority.credentials\`, and a job listing a connector its project does not hold fails as any credential not delivered does, its run ending RunCredentialAbsent with that name.`;
+
+/** How a connector write is answered, which each of them says. */
+const chuggyConnectorWriteDescription = `A write needs \`administer\` in read_abilities, and without it the route answers 404. The answer is the API's, its status and body unaltered, a refusal included: 409 ConnectorStale with the \`standing\` revision, absent where none stands, for a revision that is not the one standing`;
+
+/**
+ * A page of connector changes as one answer: the newest that fit, and `next`
+ * the oldest of them where this answer left older ones out, since the route
+ * answers the changes before the `before` it is given. Where none fit the
+ * page is answered whole, for the handler to refuse.
+ */
+function readConnectorHistoryPage(page) {
+  const { changes } = page;
+  if (
+    !Array.isArray(changes) ||
+    !changes.every((change) => Number.isSafeInteger(change?.change))
+  )
+    return undefined;
+  const composed = (kept) =>
+    kept === changes.length
+      ? page
+      : {
+          ...page,
+          changes: changes.slice(0, kept),
+          next: changes[kept - 1].change,
+        };
+  const kept = chuggyToolAnswerFitting(
+    changes.length,
+    (count) => `HTTP 200\n${JSON.stringify(composed(count))}`,
+  );
+  return composed(kept === 0 ? changes.length : kept);
+}
+
 /** Where an agent-account tool acts, which each of them says. */
 const chuggyAgentAccountDescription = `It acts on your owner's own account, at no tenant and no project, whichever project this server is bound to.`;
 
@@ -3048,6 +3104,92 @@ export const chuggyProjectTools = [
         context,
         projectPath(context, "ticketProposalMerge", { ticket: args.ticket }),
         "POST",
+      ),
+  },
+  {
+    name: "list_connectors",
+    annotations: {
+      title: "List connectors",
+      readOnlyHint: true,
+      openWorldHint: false,
+    },
+    description: `This project's connectors, by name, each with the \`revision\` a write against it names. Call it before write_connector or remove_connector. ${chuggyConnectorDescription} Answers JSON: \`connectors\`, each its \`name\`, \`revision\`, \`kind\` and \`settings\`.`,
+    shape: () => ({}),
+    call: (context) => read(context, projectPath(context, "connectors")),
+  },
+  {
+    name: "read_connector_history",
+    annotations: {
+      title: "Read connector history",
+      readOnlyHint: true,
+      openWorldHint: false,
+    },
+    description: `One page of who changed this project's connectors, what and when, newest first. Answers JSON: \`changes\`, each its \`change\`, \`changedAt\`, \`author\`, the \`name\` and its \`action\`, Created, Changed or Removed, with the \`kind\` and \`settings\` it was left with where it was not removed; and \`next\`, absent on the last page, which \`before\` reads the page after with. A page larger than one answer holds answers its newest changes and the \`next\` after them.`,
+    shape: () => ({
+      before: connectorRevisionSchema
+        .describe(
+          "The `next` the previous page answered, for the page after it; left out, the first page.",
+        )
+        .optional(),
+    }),
+    call: (context, { before }) =>
+      readReshaped(
+        context,
+        `${projectPath(context, "connectorHistory")}${search({ before })}`,
+        "a page of connector changes",
+        readConnectorHistoryPage,
+        chuggyToolConnectorHistoryResponseBytesMax,
+      ),
+  },
+  {
+    name: "write_connector",
+    annotations: {
+      title: "Write connector",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description: `Creates or replaces one of this project's connectors, by its name, on your owner's word only. ${chuggyConnectorDescription} A replace is written against the \`revision\` list_connectors answered, and a create against none. ${chuggyConnectorWriteDescription}, 409 ConnectorLimitReached for a create past the project's limit, and 201 for a create and 200 for a replace, each with the connector as it now stands.`,
+    shape: () => ({
+      name: connectorNameSchema.describe(
+        "The connector's name: lower-case letters, digits and inner hyphens.",
+      ),
+      connector: connectorWriteRequestSchema.describe(
+        "The connector written whole: its `kind`, that kind's `settings`, and `expectedRevision`, the `revision` list_connectors answered, where it replaces one, left out where it creates one.",
+      ),
+    }),
+    call: (context, { name, connector }) =>
+      write(
+        context,
+        projectPath(context, "connector", { name }),
+        "PUT",
+        connector,
+      ),
+  },
+  {
+    name: "remove_connector",
+    annotations: {
+      title: "Remove connector",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description: `Removes one of this project's connectors, by its name, against its revision, on your owner's word only. A job that still asks for it then fails as any credential not delivered does. ${chuggyConnectorWriteDescription}, 404 ConnectorNotFound for no connector of that name, and 204 for one removed.`,
+    shape: () => ({
+      name: connectorNameSchema.describe(
+        "The connector's name, as list_connectors answers it.",
+      ),
+      expectedRevision: connectorRevisionSchema.describe(
+        "The connector's `revision`, as list_connectors answers it.",
+      ),
+    }),
+    call: (context, { name, expectedRevision }) =>
+      write(
+        context,
+        `${projectPath(context, "connector", { name })}${search({ expectedRevision })}`,
+        "DELETE",
       ),
   },
 ];
