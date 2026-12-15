@@ -3065,6 +3065,28 @@ function assertPushedUnder(push, credential) {
     assert.equal(push.options.env[name], value, name);
 }
 
+/** A work task sent `handoffPaths` hands back nothing; `entrypointHandoffs.test.mjs` holds the evaluation's handoffs. */
+test("a passing work task hands nothing back whatever handoffs it is sent", async () => {
+  const { reported } = await workPublished(
+    commandedWorker,
+    commandedRun(0),
+    undefined,
+    {
+      context: {
+        task: {
+          ...task,
+          ...workAttempt,
+          worker: commandedWorker,
+          handoffPaths: ["absent.txt"],
+        },
+      },
+    },
+  );
+
+  assert.equal(reported.verdict, "Pass");
+  assert.deepEqual(reported.handoffs, []);
+});
+
 /** What a commanded stage hands the publisher, its exit status being its verdict. */
 function commandedRun(exitStatus) {
   return {
@@ -5242,10 +5264,12 @@ function standInPlane(
   });
 }
 
-/** A work task whose agent reads its credential, as a real one does, over `fields`. */
+/** A work task whose agent reads its credential, as a real one does, over `fields`, naming no `handoffPaths`, which only a command evaluation is sent. */
 function agentAnswer(fields = {}) {
+  const answer = { ...fetchedAnswer };
+  delete answer.handoffPaths;
   return {
-    ...fetchedAnswer,
+    ...answer,
     ...fields,
     authority: {
       ...fetchedAnswer.authority,

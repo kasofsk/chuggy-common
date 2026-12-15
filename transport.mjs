@@ -45,6 +45,7 @@ export const workerFeaturesImplemented = [
   "ChatSessionThreads",
   "TargetMerge",
   "PushPathsRefused",
+  "HandoffPaths",
   "ThreadTicketWakes",
 ];
 

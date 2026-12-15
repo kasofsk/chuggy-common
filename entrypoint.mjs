@@ -76,15 +76,17 @@ import {
   constants,
   mkdir,
   mkdtemp,
+  open,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { promisify, TextDecoder } from "node:util";
 import { createInterface } from "node:readline";
 import { Socket } from "node:net";
 
@@ -1579,14 +1581,140 @@ const reportSummaryBlank = "the agent's summary held no printable text";
 
 /**
  * A run's summary as the report row accepts it, or a note that an agent's
- * summary had nothing printable, led by where a failed attempt's changes are
- * kept so that no length of summary cuts it.
+ * summary had nothing printable, led by `lead` where there is one, such as
+ * where a failed attempt's changes are kept, so that no length of summary
+ * cuts it.
  */
-function reportSummary(summary, scrub, kept) {
+function reportSummary(summary, scrub, lead) {
   const text = workerReportText(summary, scrub) || reportSummaryBlank;
-  return kept === undefined
-    ? text
-    : workerReportText(`${workSourceKept(kept)} ${text}`, scrub);
+  return lead === undefined ? text : workerReportText(`${lead} ${text}`, scrub);
+}
+
+/** What a report says of a declared handoff, by why it is not handed back. */
+const publishWorkerResultHandoffRefusals = {
+  missing: "is missing",
+  irregular: "is not a regular file",
+  symlink: "resolves outside the checkout through a symlink",
+  climb: "resolves outside the checkout through a `..` segment",
+  large: `is larger than the upload bound of ${String(workerPlaneUploadBytesMax)} bytes`,
+};
+
+/** Whether `path` lies outside `directory`, both absolute. */
+function publishWorkerResultHandoffOutside(directory, path) {
+  const within = relative(directory, path);
+  return within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within);
+}
+
+/** At most one byte more of `path` than an upload takes, so a larger file is told without reading it whole. */
+async function publishWorkerResultHandoffBytes(path) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const buffer = Buffer.alloc(workerPlaneUploadBytesMax + 1);
+    let filled = 0;
+    while (filled < buffer.byteLength) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        filled,
+        buffer.byteLength - filled,
+        filled,
+      );
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    return buffer.subarray(0, filled);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** `bytes` as text where they decode as UTF-8, a leading byte order mark kept, so the text encodes back to them. */
+function publishWorkerResultHandoffText(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The bytes a declared handoff uploads, or the key of
+ * `publishWorkerResultHandoffRefusals` that refuses it. A file that decodes as
+ * UTF-8 is scrubbed as a diagnostic is, and the bound is held on what the
+ * scrub leaves; any other goes up as it is, since a text replacement would
+ * corrupt it. A link that loops is no regular file.
+ */
+async function publishWorkerResultHandoffRead(context, checkout, path) {
+  const named = resolve(checkout.directory, path);
+  if (publishWorkerResultHandoffOutside(checkout.directory, named))
+    return { refused: "climb" };
+  let real;
+  try {
+    real = await realpath(named);
+  } catch (failure) {
+    if (failure?.code === "ENOENT" || failure?.code === "ENOTDIR")
+      return { refused: "missing" };
+    if (failure?.code === "ELOOP") return { refused: "irregular" };
+    throw failure;
+  }
+  if (publishWorkerResultHandoffOutside(checkout.real, real))
+    return { refused: "symlink" };
+  if (!(await stat(real)).isFile()) return { refused: "irregular" };
+  const bytes = await publishWorkerResultHandoffBytes(real);
+  const text = publishWorkerResultHandoffText(bytes);
+  const content = text === undefined ? bytes : Buffer.from(context.scrub(text));
+  if (content.byteLength > workerPlaneUploadBytesMax)
+    return { refused: "large" };
+  return { content };
+}
+
+/**
+ * What a passing evaluation hands back: each file its task names, uploaded in
+ * the order named. Any refused leaves nothing handed back and is the report's
+ * lead, naming each path and why. Every other run hands back nothing.
+ */
+async function publishWorkerResultHandoffs(context, workspace, verdict) {
+  const paths = context.task.handoffPaths;
+  if (
+    context.task.taskKind !== "Evaluation" ||
+    verdict !== "Pass" ||
+    paths === undefined
+  )
+    return { handoffs: [] };
+  const checkout = {
+    directory: resolve(workspace.directory),
+    real: await realpath(workspace.directory),
+  };
+  const read = [];
+  for (const path of paths)
+    read.push({
+      path,
+      ...(await publishWorkerResultHandoffRead(context, checkout, path)),
+    });
+  const refused = read.filter((handoff) => handoff.refused !== undefined);
+  if (refused.length > 0)
+    return {
+      handoffs: [],
+      refused: refused
+        .map(
+          ({ path, refused: why }) =>
+            `The handoff ${JSON.stringify(path)} ${publishWorkerResultHandoffRefusals[why]}.`,
+        )
+        .join(" "),
+    };
+  const handoffs = [];
+  for (const { path, content } of read)
+    handoffs.push(
+      await upload(
+        context.task,
+        context.bearer,
+        path,
+        content,
+        context.request,
+      ),
+    );
+  return { handoffs };
 }
 
 async function credentialValues(mounted) {
@@ -2370,16 +2498,26 @@ export async function publishWorkerResult(
     await diagnostic(context, diagnosticPath, output),
     ...(await summaryDiagnostics(context, summaryPath, result.summary)),
   ];
+  const { handoffs, refused } = await publishWorkerResultHandoffs(
+    context,
+    workspace,
+    result.verdict,
+  );
+  const verdict = refused === undefined ? result.verdict : "Fail";
   const clearing =
-    result.verdict === "Pass"
+    verdict === "Pass"
       ? await workCheckpointClearing(context, workspace)
       : undefined;
   try {
     await context.stopLease();
     await report(context, {
-      verdict: result.verdict,
-      report: reportSummary(result.summary, context.scrub, kept),
-      handoffs: [],
+      verdict,
+      report: reportSummary(
+        result.summary,
+        context.scrub,
+        kept === undefined ? refused : workSourceKept(kept),
+      ),
+      handoffs,
       ...(source === undefined ? {} : { source }),
       ...(context.evaluatedTree === undefined
         ? {}
