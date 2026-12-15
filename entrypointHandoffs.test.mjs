@@ -203,6 +203,26 @@ for (const { path, arrange, said } of refusals)
     assert.deepEqual(manifest.handoffs, []);
   });
 
+test("a declared file over the upload bound on disk is refused whatever the scrub leaves", async () => {
+  const { handoffs, manifest } = await handedBack({
+    handoffPaths: ["plan.txt"],
+    arrange: (directory) =>
+      writeFile(
+        join(directory, "plan.txt"),
+        `${secret}${"a".repeat(workerPlaneUploadBytesMax - secret.length)}END`,
+      ),
+  });
+
+  assert.ok(secret.length > redaction.length);
+  assert.equal(manifest.verdict, "Fail");
+  assert.equal(
+    manifest.report,
+    `The handoff "plan.txt" is larger than the upload bound of ${String(workerPlaneUploadBytesMax)} bytes. the checks ran`,
+  );
+  assert.deepEqual(handoffs, []);
+  assert.deepEqual(manifest.handoffs, []);
+});
+
 test("a link to a file inside the checkout hands back the file", async () => {
   const { handoffs, manifest } = await handedBack({
     files: { "plan.txt": "plan\n" },

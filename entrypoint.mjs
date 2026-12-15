@@ -1641,8 +1641,8 @@ function publishWorkerResultHandoffText(bytes) {
 /**
  * The bytes a declared handoff uploads, or the key of
  * `publishWorkerResultHandoffRefusals` that refuses it. A file that decodes as
- * UTF-8 is scrubbed as a diagnostic is, and the bound is held on what the
- * scrub leaves; any other goes up as it is, since a text replacement would
+ * UTF-8 is scrubbed as a diagnostic is, and the bound is held both on the
+ * file and on what the scrub leaves; any other goes up as it is, since a text replacement would
  * corrupt it. A link that loops is no regular file.
  */
 async function publishWorkerResultHandoffRead(context, checkout, path) {
@@ -1662,6 +1662,7 @@ async function publishWorkerResultHandoffRead(context, checkout, path) {
     return { refused: "symlink" };
   if (!(await stat(real)).isFile()) return { refused: "irregular" };
   const bytes = await publishWorkerResultHandoffBytes(real);
+  if (bytes.byteLength > workerPlaneUploadBytesMax) return { refused: "large" };
   const text = publishWorkerResultHandoffText(bytes);
   const content = text === undefined ? bytes : Buffer.from(context.scrub(text));
   if (content.byteLength > workerPlaneUploadBytesMax)
