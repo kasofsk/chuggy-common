@@ -108,6 +108,12 @@ test("every feature the contract names is either implemented here or named as no
   assert.equal(new Set(named).size, named.length);
 });
 
+/** Catches the feature moved to the unimplemented list, which stops a plane sending an evaluation's `handoffPaths`. */
+test("the core advertises HandoffPaths, which an evaluation's handoffs are sent under", () => {
+  assert.ok(workerFeaturesImplemented.includes("HandoffPaths"));
+  assert.ok(!workerFeaturesUnimplemented.includes("HandoffPaths"));
+});
+
 /**
  * A refusal the caller settles for is an answer, not a fault: without the list
  * every other failing status is a throw.
