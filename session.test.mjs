@@ -1196,6 +1196,7 @@ test("a thread is served origination, revocation and the thread reads", async ()
     "return_ticket",
     "update_ticket",
     "dispatch_ticket",
+    "resume_ticket",
     "list_threads",
     "read_thread",
     "read_thread_transcript",
@@ -1229,6 +1230,7 @@ test("a reader is served neither origination nor revocation, and each is disallo
     "return_ticket",
     "update_ticket",
     "dispatch_ticket",
+    "resume_ticket",
   ]) {
     assert.ok(!registered.includes(tool), `a reader was served ${tool}`);
     assert.ok(

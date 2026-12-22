@@ -164,8 +164,8 @@
  * reach the tool, and the derived-work rule is that mapping rather than a
  * sentence in a description. `revoke_ticket`, `take_ticket`, `return_ticket`
  * and `update_ticket` are under that capability too, which is what keeps them
- * from a roster that does not hold it, and `dispatch_ticket` is under
- * `TicketDispatch` alone.
+ * from a roster that does not hold it, and `dispatch_ticket` and
+ * `resume_ticket` are under `TicketDispatch` alone.
  *
  * A TAKE NAMES NO MEMBER. `take_ticket` and `return_ticket` take a ticket and
  * send nothing else, so work moves onto a member's runner and account only as
@@ -2931,6 +2931,20 @@ export const chuggyProjectTools = [
     description: `Submits the dispatch of one released ticket, on your owner's word only, which starts its work now. It is your owner's dispatch, so where they may not dispatch in this project the submission is answered 404, though the ticket exists. Only a Pending ticket whose dependencies are all Done can be dispatched, and any other is answered without anything being submitted. A ticket that moved between this tool reading it and submitting is refused (TicketChanged), so call again. ${chuggySubmissionDescription}`,
     shape: (z) => ({ ticket: ticket(z) }),
     call: (context, args) => dispatchTicket(context, args.ticket),
+  },
+  {
+    name: "resume_ticket",
+    annotations: {
+      title: "Resume ticket",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description: `Submits the resume of one Escalated ticket, on your owner's word only. Work that failed or could not run, and an evaluation that failed, run the ticket's work again in a new cycle; an evaluation that was blocked runs its blocked evaluators again; a landing that could not go through is tried again. read_ticket's \`escalation\` says where the ticket stopped. A ticket that is not Escalated is refused, its \`code\` TicketNotResumable. ${chuggySubmissionDescription}`,
+    shape: (z) => ({ ticket: ticket(z) }),
+    call: (context, args) =>
+      submit(context, { mutation: "ResumeTicket", ticket: args.ticket }),
   },
   {
     name: "read_lead_settings",

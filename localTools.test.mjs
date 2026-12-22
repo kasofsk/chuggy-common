@@ -393,6 +393,7 @@ test("a submitted command is described as a new operation each call, and every o
   assert.deepEqual(submissions.sort(), [
     "dispatch_ticket",
     "release_draft",
+    "resume_ticket",
     "revoke_ticket",
     "update_ticket",
   ]);
