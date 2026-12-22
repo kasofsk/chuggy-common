@@ -2841,32 +2841,44 @@ test("releasing a draft submits one operation and answers its id, not an outcome
   assert.equal(textOf(answer), `HTTP 202\n${accepted}`);
 });
 
-test("revoking a ticket submits one operation naming that ticket and nothing else, and answers its id", async () => {
-  const accepted = JSON.stringify({ operation: "o", state: "Pending" });
-  const { api, call } = toolsOf({}, () => ({ status: 202, body: accepted }));
+test("revoking or resuming a ticket submits one operation naming that ticket and nothing else, and answers its id", async () => {
+  for (const [tool, mutation] of [
+    ["revoke_ticket", "RevokeTicket"],
+    ["resume_ticket", "ResumeTicket"],
+  ]) {
+    const accepted = JSON.stringify({ operation: "o", state: "Pending" });
+    const { api, call } = toolsOf({}, () => ({ status: 202, body: accepted }));
 
-  const answer = await call("revoke_ticket", { ticket: 26 });
+    const answer = await call(tool, { ticket: 26 });
 
-  assert.equal(api.calls.length, 1);
-  assert.equal(api.calls[0].method, "POST");
-  assert.equal(
-    api.calls[0].path,
-    "/api/v1/tenants/vteng/projects/chuggy/operations",
-  );
-  assert.equal(
-    api.calls[0].init.headers["content-type"],
-    "application/vnd.chuggy.v1+json",
-  );
-  const body = JSON.parse(api.calls[0].init.body);
-  assert.deepEqual(Object.keys(body).sort(), ["mutation", "operation"]);
-  assert.deepEqual(body.mutation, { mutation: "RevokeTicket", ticket: 26 });
-  assert.equal(
-    body.operation,
-    chuggyOperationIdentity("turn-1", body.mutation),
-  );
-  assert.equal(api.calls[0].init.headers["idempotency-key"], body.operation);
-  assert.equal(textOf(answer), `HTTP 202\n${accepted}`);
-  assert.ok(answer.isError === undefined);
+    assert.equal(api.calls.length, 1, tool);
+    assert.equal(api.calls[0].method, "POST", tool);
+    assert.equal(
+      api.calls[0].path,
+      "/api/v1/tenants/vteng/projects/chuggy/operations",
+      tool,
+    );
+    assert.equal(
+      api.calls[0].init.headers["content-type"],
+      "application/vnd.chuggy.v1+json",
+      tool,
+    );
+    const body = JSON.parse(api.calls[0].init.body);
+    assert.deepEqual(Object.keys(body).sort(), ["mutation", "operation"], tool);
+    assert.deepEqual(body.mutation, { mutation, ticket: 26 });
+    assert.equal(
+      body.operation,
+      chuggyOperationIdentity("turn-1", body.mutation),
+      tool,
+    );
+    assert.equal(
+      api.calls[0].init.headers["idempotency-key"],
+      body.operation,
+      tool,
+    );
+    assert.equal(textOf(answer), `HTTP 202\n${accepted}`, tool);
+    assert.ok(answer.isError === undefined, tool);
+  }
 });
 
 test("updating a ticket submits one operation naming the ticket, the revision read and the draft's, and answers its id", async () => {
@@ -3022,28 +3034,32 @@ test("the dispatch tool says whose word it takes and that it is the owner's own 
     assert.match(description, said);
 });
 
-test("one call revokes one ticket: a list, a ticket that is no number and no ticket at all reach nothing", async () => {
-  const { api, call } = toolsOf();
+test("one call revokes or resumes one ticket: a list, a ticket that is no number and no ticket at all reach nothing", async () => {
+  for (const tool of ["revoke_ticket", "resume_ticket"]) {
+    const { api, call } = toolsOf();
 
-  for (const args of [
-    { ticket: [26, 27] },
-    { ticket: 0 },
-    { ticket: "26" },
-    {},
-  ])
-    assert.equal((await call("revoke_ticket", args)).isError, true);
-  assert.equal(api.calls.length, 0);
+    for (const args of [
+      { ticket: [26, 27] },
+      { ticket: 0 },
+      { ticket: "26" },
+      {},
+    ])
+      assert.equal((await call(tool, args)).isError, true, tool);
+    assert.equal(api.calls.length, 0, tool);
+  }
 });
 
-test("a revocation the machine refuses is relayed unaltered and never asked again", async () => {
-  const body = JSON.stringify({ error: { code: "MutationNotAdmitted" } });
-  const { api, call } = toolsOf({}, () => ({ status: 409, body }));
+test("a revocation or a resume the machine refuses is relayed unaltered and never asked again", async () => {
+  for (const tool of ["revoke_ticket", "resume_ticket"]) {
+    const body = JSON.stringify({ error: { code: "MutationNotAdmitted" } });
+    const { api, call } = toolsOf({}, () => ({ status: 409, body }));
 
-  const answer = await call("revoke_ticket", { ticket: 25 });
+    const answer = await call(tool, { ticket: 25 });
 
-  assert.equal(textOf(answer), `HTTP 409\n${body}`);
-  assert.equal(answer.isError, true);
-  assert.equal(api.calls.length, 1);
+    assert.equal(textOf(answer), `HTTP 409\n${body}`, tool);
+    assert.equal(answer.isError, true, tool);
+    assert.equal(api.calls.length, 1, tool);
+  }
 });
 
 test("a take and a return post to their ticket's own route and send nothing else, a member named included", async () => {
@@ -3314,6 +3330,16 @@ test("the descriptions say what the server does where a session reads it", () =>
     ],
     update_ticket: programShortClaims,
     revoke_ticket: [/same turn is the same operation/, /other than Pending/],
+    resume_ticket: [
+      /one Escalated ticket, on your owner's word only/,
+      /Work that failed or could not run, and an evaluation that failed, run the ticket's work again in a new cycle/,
+      /an evaluation that was blocked runs its blocked evaluators again/,
+      /a landing that could not go through is tried again/,
+      /read_ticket's `escalation` says where the ticket stopped/,
+      /not Escalated is refused, its `code` TicketNotResumable/,
+      /same turn is the same operation/,
+      /other than Pending/,
+    ],
     initialize_draft: [
       /run in that order/,
       /a failed stage ends evaluation/,
@@ -4049,6 +4075,7 @@ const projectToolArguments = {
   take_ticket: { ticket: 26 },
   return_ticket: { ticket: 26 },
   dispatch_ticket: { ticket: 26 },
+  resume_ticket: { ticket: 26 },
   update_ticket: {
     ticket: 26,
     expectedRevision: 3,
@@ -4137,7 +4164,7 @@ test("every project tool reaches its own session's project, an account tool its 
   }
 });
 
-test("origination, revocation, updating and dispatching are registered for a thread's roster and for no reader's", () => {
+test("origination, revocation, updating, dispatching and resuming are registered for a thread's roster and for no reader's", () => {
   const registered = (capabilities) =>
     chuggyToolDefinitions(
       chuggyToolContext(task, bearer, {
@@ -4156,7 +4183,10 @@ test("origination, revocation, updating and dispatching are registered for a thr
     "add_epic_tickets",
     "remove_epic_tickets",
   ]);
-  assert.deepEqual(registered(["TicketDispatch"]), ["dispatch_ticket"]);
+  assert.deepEqual(registered(["TicketDispatch"]), [
+    "dispatch_ticket",
+    "resume_ticket",
+  ]);
   for (const tool of [
     "create_draft",
     "revoke_ticket",
@@ -4168,6 +4198,7 @@ test("origination, revocation, updating and dispatching are registered for a thr
     "add_epic_tickets",
     "remove_epic_tickets",
     "dispatch_ticket",
+    "resume_ticket",
   ]) {
     assert.ok(registered([...threadRoster]).includes(tool), tool);
     assert.ok(
